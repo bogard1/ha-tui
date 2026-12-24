@@ -25,7 +25,7 @@ Or manually:
 ```bash
 python3 -m venv .venv
 source .venv/bin/activate
-pip install -r requirements.txt
+pip install -r requirements-dev.txt
 cp .env.example .env
 ```
 
@@ -55,6 +55,9 @@ Then add it to your `.env` file:
 HA_TOKEN=your_token_here
 ```
 
+Keep `.env` private. TLS certificate verification is enabled by default; only
+disable `verify_ssl` for a trusted setup when you understand the risks.
+
 ### 2. Create `dashboard.yml`
 
 Copy the example and edit it:
@@ -69,7 +72,7 @@ Basic structure:
 ha:
   url: "http://192.168.1.100:8123"
   token: "${HA_TOKEN}"
-  verify_ssl: false
+  verify_ssl: true
 
 ui:
   refresh_ms: 250
@@ -102,6 +105,10 @@ make run
 # Or with a custom config file:
 .venv/bin/python ha-tui.py my-dashboard.yml
 ```
+
+The dashboard retries a failed connection and reloads states after reconnecting.
+Configuration errors are reported on reload. Changes to `ha` connection settings
+require restarting the application.
 
 ## Widget Types
 
@@ -144,6 +151,9 @@ make run
   label: "Power"
   window: 120
 ```
+
+Sparklines show samples collected while the dashboard is running, not the
+historical data stored by Home Assistant. Samples are kept in memory only.
 
 ### `toggle` — Light/switch control (clickable)
 

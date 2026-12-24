@@ -33,15 +33,23 @@ class HAClient:
         if self.session is None:
             self.session = aiohttp.ClientSession()
         ssl_ctx = self._ssl_ctx() if self.base_url.startswith("https") else None
-        self._ws = await websockets.connect(self.ws_url, ssl=ssl_ctx)
-        msg = json.loads(await self._ws.recv())
-        if msg["type"] != "auth_required":
-            raise RuntimeError(f"Expected auth_required, got: {msg['type']}")
-        await self._ws.send(json.dumps({"type": "auth", "access_token": self.token}))
-        msg = json.loads(await self._ws.recv())
-        if msg["type"] != "auth_ok":
-            raise RuntimeError(f"Autenticación fallida: {msg.get('message', msg['type'])}")
-        await self._ws.send(json.dumps({"id": 1, "type": "subscribe_events", "event_type": "state_changed"}))
+        ws = await websockets.connect(self.ws_url, ssl=ssl_ctx)
+        try:
+            msg = json.loads(await ws.recv())
+            if msg["type"] != "auth_required":
+                raise RuntimeError(f"Expected auth_required, got: {msg['type']}")
+            await ws.send(json.dumps({"type": "auth", "access_token": self.token}))
+            msg = json.loads(await ws.recv())
+            if msg["type"] != "auth_ok":
+                raise RuntimeError(f"Autenticación fallida: {msg.get('message', msg['type'])}")
+            await ws.send(json.dumps({"id": 1, "type": "subscribe_events", "event_type": "state_changed"}))
+            msg = json.loads(await ws.recv())
+            if msg.get("type") != "result" or msg.get("id") != 1 or not msg.get("success"):
+                raise RuntimeError(f"Error al suscribirse a estados: {msg.get('error', msg)}")
+        except BaseException:
+            await ws.close()
+            raise
+        self._ws = ws
         self.connected = True
 
     async def initial_states(self) -> None:
@@ -51,11 +59,15 @@ class HAClient:
             ssl=self._ssl_ctx(),
         ) as r:
             r.raise_for_status()
-            for st in await r.json():
+            states = await r.json()
+            self.state_cache.clear()
+            for st in states:
                 self.state_cache[st["entity_id"]] = st
                 try:
                     v = float(st.get("state"))
-                    self.history.setdefault(st["entity_id"], []).append(v)
+                    hist = self.history.setdefault(st["entity_id"], [])
+                    hist.append(v)
+                    del hist[:-600]
                 except (ValueError, TypeError):
                     pass
 
@@ -63,12 +75,28 @@ class HAClient:
         backoff = 1
         while True:
             try:
+                if not self.connected:
+                    await self.connect_ws()
+                    try:
+                        await self.initial_states()
+                    except Exception:
+                        await self._ws.close()
+                        self.connected = False
+                        raise
+                    if self.on_state_change:
+                        self.on_state_change()
+                backoff = 1
                 async for raw in self._ws:
                     msg = json.loads(raw)
                     if msg.get("type") == "event" and msg["event"].get("event_type") == "state_changed":
-                        new_state = msg["event"]["data"].get("new_state")
+                        data = msg["event"]["data"]
+                        new_state = data.get("new_state")
                         if new_state:
                             ent = new_state["entity_id"]
+                            cached = self.state_cache.get(ent, {})
+                            if (cached.get("last_updated") and new_state.get("last_updated")
+                                    and new_state["last_updated"] < cached["last_updated"]):
+                                continue
                             self.state_cache[ent] = new_state
                             try:
                                 v = float(new_state.get("state"))
@@ -80,18 +108,23 @@ class HAClient:
                                 pass
                             if self.on_state_change:
                                 self.on_state_change()
-                backoff = 1
+                        elif data.get("entity_id"):
+                            ent = data["entity_id"]
+                            cached = self.state_cache.get(ent, {})
+                            if (cached.get("last_updated") and msg["event"].get("time_fired")
+                                    and msg["event"]["time_fired"] < cached["last_updated"]):
+                                continue
+                            self.state_cache.pop(ent, None)
+                            self.history.pop(ent, None)
+                            if self.on_state_change:
+                                self.on_state_change()
             except Exception as e:
                 logger.warning("WebSocket error: %s", e)
             self.connected = False
             await asyncio.sleep(backoff)
             backoff = min(backoff * 2, 60)
-            try:
-                await self.connect_ws()
-            except Exception as e:
-                logger.warning("Reconnect failed: %s", e)
 
-    async def call_service(self, service: str, payload: dict[str, Any]) -> Any:
+    async def call_service(self, service: str, payload: dict[str, Any], *, return_response: bool = False) -> Any:
         domain, srv = service.split("/")
         async with self.session.post(  # type: ignore[union-attr]
             f"{self.base_url}/api/services/{domain}/{srv}",
@@ -101,6 +134,7 @@ class HAClient:
             },
             json=payload,
             ssl=self._ssl_ctx(),
+            params={"return_response": ""} if return_response else None,
         ) as r:
             r.raise_for_status()
             return await r.json()

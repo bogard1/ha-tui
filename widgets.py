@@ -6,6 +6,8 @@ from textual.widgets import Static, Button
 from textual.containers import Horizontal
 
 _ON_STATES: set[str] = {"on", "open", "detected", "home", "true"}
+_OFF_STATES: set[str] = {"off", "closed", "clear", "not_home", "false"}
+_SPECIAL_STATES = {"unknown": "Desconocido", "unavailable": "No disponible"}
 _SPARK_BLOCKS = "▁▂▃▄▅▆▇█"
 _WX_ICONS: dict[str, str] = {
     "sunny": "☀", "clear-night": "🌙", "cloudy": "☁",
@@ -67,7 +69,8 @@ class BinaryWidget(Static):
         st = self.state_cache.get(self.entity) if self.state_cache else None
         if not st:
             return f"{self.label}\n—"
-        text = self.on_text if st.get("state") in _ON_STATES else self.off_text
+        state = st.get("state")
+        text = self.on_text if state in _ON_STATES else self.off_text if state in _OFF_STATES else _SPECIAL_STATES.get(state, str(state or "Desconocido"))
         return f"{self.label}\n[b]{text}[/b]"
 
 
@@ -124,24 +127,35 @@ class ToggleWidget(Static):
         self.toggle_service = toggle_service
         self.state_cache = state_cache
         self.ha = ha
+        self._status = ""
 
     async def on_click(self) -> None:
         if not self.ha or not self.entity:
             return
+        st = self.state_cache.get(self.entity) if self.state_cache else None
+        if not st or st.get("state") not in _ON_STATES | _OFF_STATES:
+            self._status = "Control no disponible"
+            self.refresh()
+            return
         try:
             await self.ha.call_service(self.toggle_service, {"entity_id": self.entity})
-        except Exception:
-            pass
+            self._status = ""
+        except Exception as e:
+            self._status = f"Error: {e}"
+        self.refresh()
 
     def render(self) -> str:
         st = self.state_cache.get(self.entity) if self.state_cache else None
         if not st:
             return f"[dim]{self.label}[/dim]\n—"
-        is_on = st.get("state") in _ON_STATES
+        state_value = st.get("state")
+        if state_value not in _ON_STATES | _OFF_STATES:
+            return f"{self.label}\n{_SPECIAL_STATES.get(state_value, str(state_value or 'Desconocido'))}"
+        is_on = state_value in _ON_STATES
         icon = "●" if is_on else "○"
         text = self.on_text if is_on else self.off_text
         state = f"[bold yellow]{icon}  {text}[/bold yellow]" if is_on else f"[dim]{icon}  {text}[/dim]"
-        return f"{self.label}\n{state}"
+        return f"{self.label}\n{state}" + (f"\n{self._status}" if self._status else "")
 
 
 class HeadingWidget(Static):
@@ -212,6 +226,7 @@ class WeatherWidget(Static):
         self._state_cache = state_cache
         self._ha = ha
         self._forecast: list[dict[str, Any]] = []
+        self._forecast_error = ""
 
     def on_mount(self) -> None:
         self.run_worker(self._refresh_forecast(), exclusive=False)
@@ -224,15 +239,13 @@ class WeatherWidget(Static):
             data = await self._ha.call_service(
                 "weather/get_forecasts",
                 {"entity_id": self._entity, "type": "daily"},
+                return_response=True,
             )
-            if isinstance(data, dict):
-                self._forecast = data.get(self._entity, {}).get("forecasts", [])
-            elif isinstance(data, list) and data:
-                self._forecast = data[0].get("forecasts", [])
-            if self._forecast:
-                self.refresh()
-        except Exception:
-            pass
+            self._forecast = data["service_response"][self._entity]["forecast"]
+            self._forecast_error = ""
+        except Exception as e:
+            self._forecast_error = f"Previsión no disponible: {e}"
+        self.refresh()
 
     def render(self) -> str:
         state_data = self._state_cache.get(self._entity) if self._state_cache else None
@@ -277,6 +290,8 @@ class WeatherWidget(Static):
                     day = dt[:3] if dt else "—"
                 temp_str = f"{high}°" + (f"/{low}°" if low != "" else "")
                 lines.append(f"[dim]{day}[/dim]  {temp_str}  {ficon}")
+        elif self._forecast_error:
+            lines.append(self._forecast_error)
 
         return "\n".join(lines)
 
@@ -290,6 +305,7 @@ class SpotifyWidget(Widget):
         self._ha = ha
         self._state_cache = state_cache
         self._history = history
+        self._status = ""
 
     def compose(self) -> ComposeResult:
         yield Static("", id="sp-info")
@@ -328,6 +344,8 @@ class SpotifyWidget(Widget):
             bar_width = 26
             filled = int(pct * bar_width)
             lines.append(f"[dim]{'█' * filled}{'░' * (bar_width - filled)}[/dim]")
+        if self._status:
+            lines.append(self._status)
 
         self.query_one("#sp-info", Static).update("\n".join(lines))
         play_btn = self.query_one("#sp-play", Button)
@@ -345,8 +363,10 @@ class SpotifyWidget(Widget):
             elif btn_id == "sp-next":
                 await self._ha.call_service("media_player/media_next_track",
                                              {"entity_id": self._entity})
-        except Exception:
-            pass
+            self._status = ""
+        except Exception as e:
+            self._status = f"Error: {e}"
+        self._tick()
 
 
 def make_widget(w: dict[str, Any], state_cache: dict[str, Any],

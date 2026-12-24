@@ -1,5 +1,9 @@
 # CLAUDE.md
 
+> Architecture note: the client and widgets now live in `ha_client.py` and
+> `widgets.py`; references below to their former locations in `ha-tui.py` are
+> historical. The current default navigation uses arrow keys (also N/P), R and Q.
+
 This file provides guidance to Claude Code (claude.ai/code) when working with code in this repository.
 
 ## Project Overview
