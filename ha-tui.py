@@ -1,6 +1,7 @@
 import os, sys, asyncio, logging
 from typing import Any
 import yaml
+from urllib.parse import urlparse
 from dotenv import load_dotenv
 from textual.app import App
 from textual.widget import Widget
@@ -24,7 +25,41 @@ logger = logging.getLogger(__name__)
 def load_config(path: str = "dashboard.yml") -> dict[str, Any]:
     with open(path, "r") as f:
         raw = os.path.expandvars(f.read())
-    return yaml.safe_load(raw)
+    cfg = yaml.safe_load(raw)
+    if not isinstance(cfg, dict) or not isinstance(cfg.get("ha"), dict):
+        raise ValueError("La configuración debe contener una sección ha")
+    ha = cfg["ha"]
+    url = ha.get("url", "")
+    if not isinstance(url, str) or urlparse(url).scheme not in ("http", "https") or not urlparse(url).netloc:
+        raise ValueError("ha.url debe ser una URL HTTP o HTTPS válida")
+    token = ha.get("token")
+    if not isinstance(token, str) or not token.strip() or "${" in token:
+        raise ValueError("ha.token no está definido o contiene una variable sin resolver")
+    if not isinstance(cfg.get("pages"), list) or not cfg["pages"]:
+        raise ValueError("pages debe contener al menos una página")
+    ui = cfg.get("ui", {})
+    if not isinstance(ui, dict) or not isinstance(ui.get("refresh_ms", 250), (int, float)) or ui.get("refresh_ms", 250) <= 0:
+        raise ValueError("ui.refresh_ms debe ser un número positivo")
+    supported = {"value", "binary", "sparkline", "value_sparkline", "toggle", "action", "heading", "climate", "weather", "spotify"}
+    for page in cfg["pages"]:
+        if not isinstance(page, dict):
+            raise ValueError("Cada página debe ser un mapa")
+        sections = page.get("sections", [page])
+        if not isinstance(sections, list):
+            raise ValueError("sections debe ser una lista")
+        for section in sections:
+            if not isinstance(section, dict) or not isinstance(section.get("widgets", []), list):
+                raise ValueError("Cada sección debe contener una lista de widgets")
+            for widget in section.get("widgets", []):
+                if not isinstance(widget, dict) or widget.get("type") not in supported:
+                    raise ValueError(f"Tipo de widget no válido: {widget!r}")
+                kind = widget["type"]
+                required = ("label", "service") if kind == "action" else (() if kind == "heading" else ("entity",))
+                if any(not isinstance(widget.get(k), str) or not widget[k].strip() for k in required):
+                    raise ValueError(f"Faltan campos obligatorios en widget {kind}: {', '.join(required)}")
+                if kind == "action" and (widget["service"].count("/") != 1 or not all(widget["service"].split("/"))):
+                    raise ValueError("El servicio debe tener el formato dominio/servicio")
+    return cfg
 
 
 class HADashboard(App):
@@ -68,6 +103,7 @@ class HADashboard(App):
         self.cfg = cfg
         self.config_path = config_path
         self.page_idx = 0
+        self._widgets_dirty = True
         self.ha = HAClient(
             url=cfg["ha"]["url"],
             token=cfg["ha"]["token"],
@@ -96,21 +132,25 @@ class HADashboard(App):
             await self.ha.initial_states()
         except Exception as e:
             logger.error("Failed to connect to Home Assistant: %s", e)
-            await self.page_container.mount(
-                Static(f"[bold]Error conectando a Home Assistant[/bold]\n{e}", classes="error")
-            )
-            return
+            if self.ha._ws:
+                await self.ha._ws.close()
+            self.ha.connected = False
         self.run_worker(self.ha.pump(), exclusive=True)
-        self.ha.on_state_change = self._refresh_page_widgets
-        self.set_interval(self.cfg["ui"].get("refresh_ms", 250) / 1000.0, self._update_ui)
+        self.ha.on_state_change = self._mark_widgets_dirty
+        self.set_interval(self.cfg.get("ui", {}).get("refresh_ms", 250) / 1000.0, self._update_ui)
         await self.build_page()
+
+    def _mark_widgets_dirty(self) -> None:
+        self._widgets_dirty = True
 
     def _refresh_page_widgets(self) -> None:
         for w in self.page_container.query("*"):
             w.refresh()
 
     def _update_ui(self) -> None:
-        self._refresh_page_widgets()
+        if self._widgets_dirty:
+            self._refresh_page_widgets()
+            self._widgets_dirty = False
         self.sub_title = "● Conectado" if self.ha.connected else "○ Reconectando…"
         try:
             mtime = os.path.getmtime(self.config_path)
@@ -156,9 +196,14 @@ class HADashboard(App):
 
     def action_reload_cfg(self) -> None:
         try:
-            self.cfg = load_config(self.config_path)
+            cfg = load_config(self.config_path)
+            if cfg["ha"] != self.cfg["ha"]:
+                raise ValueError("Los cambios de conexión requieren reiniciar la aplicación")
+            self.cfg = cfg
+            self.page_idx %= len(self.cfg["pages"])
         except Exception as e:
             logger.error("Failed to reload config: %s", e)
+            self.notify(f"Error al recargar configuración: {e}", severity="error")
             return
         self.run_worker(self.build_page())
 

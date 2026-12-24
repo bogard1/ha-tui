@@ -14,7 +14,7 @@ $(VENV_PYTHON):
 	$(PYTHON) -m venv $(VENV)
 
 install: $(VENV_PYTHON)
-	$(VENV_PYTHON) -m pip install -r requirements.txt
+	$(VENV_PYTHON) -m pip install -r requirements-dev.txt
 
 env:
 	@if [ ! -f .env ]; then cp .env.example .env && echo ".env created — edit it and set HA_TOKEN"; else echo ".env already exists"; fi

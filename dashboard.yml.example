@@ -1,7 +1,7 @@
 ha:
   url: "http://homeassistant.local:8123"
   token: "${HA_TOKEN}"       # lee de .env (recomendado)
-  verify_ssl: false
+  verify_ssl: true
 
 ui:
   refresh_ms: 250            # frecuencia de repintado en ms

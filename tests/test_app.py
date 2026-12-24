@@ -21,9 +21,21 @@ def test_load_config_basic(tmp_path):
 def test_load_config_env_substitution(tmp_path, monkeypatch):
     monkeypatch.setenv("TEST_HA_TOKEN", "secret123")
     f = tmp_path / "test.yml"
-    f.write_text("ha:\n  token: '${TEST_HA_TOKEN}'\n  url: 'http://localhost'\npages: []\n")
+    f.write_text("ha:\n  token: '${TEST_HA_TOKEN}'\n  url: 'http://localhost'\npages:\n  - id: home\n")
     cfg = load_config(str(f))
     assert cfg["ha"]["token"] == "secret123"
+
+def test_load_config_rejects_unresolved_token(tmp_path):
+    f = tmp_path / "test.yml"
+    f.write_text("ha:\n  token: '${HA_TUI_MISSING_TOKEN}'\n  url: 'http://localhost'\npages:\n  - id: home\n")
+    with pytest.raises(ValueError, match="ha.token"):
+        load_config(str(f))
+
+def test_load_config_rejects_missing_widget_entity(tmp_path):
+    f = tmp_path / "test.yml"
+    f.write_text("ha:\n  token: tok\n  url: 'http://localhost'\npages:\n  - widgets:\n      - type: value\n")
+    with pytest.raises(ValueError, match="entity"):
+        load_config(str(f))
 
 
 # ── helpers ───────────────────────────────────────────────────────────────────
@@ -37,6 +49,7 @@ def _mock_ha():
     ha.pump = AsyncMock()
     ha.close = AsyncMock()
     ha.connected = True
+    ha._ws = None
     return ha
 
 
@@ -257,13 +270,14 @@ class _WeatherApp(App):
 async def test_weather_on_mount_fetches_forecast():
     mock_ha = AsyncMock()
     mock_ha.call_service.return_value = {
-        "weather.home": {"forecasts": [{"datetime": "2026-07-21", "temperature": 20, "condition": "sunny"}]}
+        "service_response": {"weather.home": {"forecast": [{"datetime": "2026-07-21", "temperature": 20, "condition": "sunny"}]}}
     }
     sc = {"weather.home": {"state": "sunny", "attributes": {"temperature": 20}}}
     app = _WeatherApp(state_cache=sc, ha=mock_ha)
     async with app.run_test(size=(80, 24)) as pilot:
         await pilot.pause(0.2)
-        mock_ha.call_service.assert_called()
+        mock_ha.call_service.assert_called_with("weather/get_forecasts", {"entity_id": "weather.home", "type": "daily"}, return_response=True)
+        assert len(app.query_one(WeatherWidget)._forecast) == 1
 
 
 # ── HADashboard via Textual Pilot ─────────────────────────────────────────────
@@ -353,8 +367,8 @@ async def test_dashboard_connection_error():
         app = HADashboard(_MINIMAL_CFG)
         async with app.run_test(size=(120, 40)) as pilot:
             await pilot.pause(0.3)
-            errors = app.query(".error")
-            assert len(errors) > 0
+            assert not mock_ha.connected
+            mock_ha.pump.assert_called_once()
 
 
 async def test_dashboard_quit():

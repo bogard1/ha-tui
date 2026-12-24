@@ -72,6 +72,18 @@ def test_binary_widget_missing_entity():
                      on_text="ON", off_text="off", state_cache={})
     assert "—" in w.render()
 
+@pytest.mark.parametrize("state,expected", [("unknown", "Desconocido"), ("unavailable", "No disponible")])
+def test_binary_special_states(state, expected):
+    w = BinaryWidget(entity="binary_sensor.x", label="X", state_cache={"binary_sensor.x": {"state": state}})
+    assert expected in w.render()
+
+async def test_toggle_unavailable_does_not_call_service():
+    ha = AsyncMock()
+    w = ToggleWidget(entity="light.x", label="X", state_cache={"light.x": {"state": "unavailable"}}, ha=ha)
+    await w.on_click()
+    ha.call_service.assert_not_awaited()
+    assert "No disponible" in w.render()
+
 
 # ── SparklineWidget ───────────────────────────────────────────────────────────
 
@@ -136,7 +148,7 @@ async def test_toggle_on_click_ha_none():
 
 async def test_toggle_on_click_calls_service():
     mock_ha = AsyncMock()
-    w = ToggleWidget(entity="light.x", label="Luz", state_cache={}, ha=mock_ha,
+    w = ToggleWidget(entity="light.x", label="Luz", state_cache={"light.x": {"state": "off"}}, ha=mock_ha,
                      toggle_service="homeassistant/toggle")
     await w.on_click()
     mock_ha.call_service.assert_called_once_with("homeassistant/toggle", {"entity_id": "light.x"})
@@ -145,7 +157,7 @@ async def test_toggle_on_click_calls_service():
 async def test_toggle_on_click_ignores_exception():
     mock_ha = AsyncMock()
     mock_ha.call_service.side_effect = Exception("timeout")
-    w = ToggleWidget(entity="light.x", label="Luz", state_cache={}, ha=mock_ha)
+    w = ToggleWidget(entity="light.x", label="Luz", state_cache={"light.x": {"state": "off"}}, ha=mock_ha)
     await w.on_click()  # should not raise
 
 
@@ -298,7 +310,7 @@ async def test_weather_refresh_no_ha():
 async def test_weather_refresh_dict_response():
     mock_ha = AsyncMock()
     mock_ha.call_service.return_value = {
-        "weather.home": {"forecasts": [{"datetime": "2026-07-21", "temperature": 20}]}
+        "service_response": {"weather.home": {"forecast": [{"datetime": "2026-07-21", "temperature": 20}]}}
     }
     w = WeatherWidget(entity="weather.home", label="Home", ha=mock_ha, state_cache={})
     with patch.object(w, "refresh"):
@@ -306,13 +318,14 @@ async def test_weather_refresh_dict_response():
     assert len(w._forecast) == 1
 
 
-async def test_weather_refresh_list_response():
+async def test_weather_refresh_invalid_response_shows_error():
     mock_ha = AsyncMock()
     mock_ha.call_service.return_value = [{"forecasts": [{"datetime": "2026-07-22", "temperature": 18}]}]
     w = WeatherWidget(entity="weather.home", label="Home", ha=mock_ha, state_cache={})
     with patch.object(w, "refresh"):
         await w._refresh_forecast()
-    assert len(w._forecast) == 1
+    assert not w._forecast
+    assert "Previsión no disponible" in w._forecast_error
 
 
 async def test_weather_refresh_empty_dict():

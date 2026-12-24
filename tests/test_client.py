@@ -59,12 +59,13 @@ def _fake_ws(recv_payloads):
     ws = MagicMock()
     ws.recv = AsyncMock(side_effect=[json.dumps(p) for p in recv_payloads])
     ws.send = AsyncMock()
+    ws.close = AsyncMock()
     return ws
 
 
 async def test_connect_ws_success():
     client = HAClient("http://test.local", "mytoken")
-    ws = _fake_ws([{"type": "auth_required"}, {"type": "auth_ok"}])
+    ws = _fake_ws([{"type": "auth_required"}, {"type": "auth_ok"}, {"type": "result", "id": 1, "success": True}])
 
     with patch("ha_client.aiohttp.ClientSession") as mock_cls, \
          patch("ha_client.websockets.connect", new_callable=AsyncMock, return_value=ws):
@@ -80,7 +81,7 @@ async def test_connect_ws_reuses_existing_session():
     client = HAClient("http://test.local", "token")
     existing = MagicMock()
     client.session = existing
-    ws = _fake_ws([{"type": "auth_required"}, {"type": "auth_ok"}])
+    ws = _fake_ws([{"type": "auth_required"}, {"type": "auth_ok"}, {"type": "result", "id": 1, "success": True}])
 
     with patch("ha_client.aiohttp.ClientSession") as mock_cls, \
          patch("ha_client.websockets.connect", new_callable=AsyncMock, return_value=ws):
@@ -108,6 +109,17 @@ async def test_connect_ws_auth_failed():
          patch("ha_client.websockets.connect", new_callable=AsyncMock, return_value=ws):
         with pytest.raises(RuntimeError, match="Autenticación fallida"):
             await client.connect_ws()
+
+async def test_connect_ws_rejects_failed_subscription():
+    client = HAClient("http://test.local", "token")
+    ws = _fake_ws([{"type": "auth_required"}, {"type": "auth_ok"},
+                   {"type": "result", "id": 1, "success": False, "error": {"code": "unauthorized"}}])
+    with patch("ha_client.aiohttp.ClientSession"), \
+         patch("ha_client.websockets.connect", new_callable=AsyncMock, return_value=ws):
+        with pytest.raises(RuntimeError, match="suscribirse"):
+            await client.connect_ws()
+    assert not client.connected
+    ws.close.assert_awaited_once()
 
 
 # ── initial_states ────────────────────────────────────────────────────────────
@@ -158,6 +170,19 @@ async def test_call_service_returns_response():
     call_url = client.session.post.call_args[0][0]
     assert call_url == "http://test.local/api/services/light/turn_on"
 
+async def test_call_service_requests_response_only_when_requested():
+    client = HAClient("http://test.local", "token")
+    client.session = _mock_post({"service_response": {}})
+    await client.call_service("weather/get_forecasts", {}, return_response=True)
+    assert client.session.post.call_args.kwargs["params"] == {"return_response": ""}
+
+async def test_initial_states_replaces_stale_cache():
+    client = HAClient("http://test.local", "token")
+    client.state_cache["sensor.old"] = {"state": "1"}
+    client.session = _mock_get([{"entity_id": "sensor.new", "state": "2"}])
+    await client.initial_states()
+    assert set(client.state_cache) == {"sensor.new"}
+
 
 # ── close ─────────────────────────────────────────────────────────────────────
 
@@ -205,6 +230,7 @@ async def _run_pump_once(client):
     async def fake_sleep(_):
         raise asyncio.CancelledError()
 
+    client.connected = True
     with patch("ha_client.asyncio.sleep", side_effect=fake_sleep), \
          patch.object(client, "connect_ws", new_callable=AsyncMock):
         try:
@@ -275,3 +301,24 @@ async def test_pump_on_state_change_not_called_for_null_state():
     await _run_pump_once(client)
 
     assert len(calls) == 0
+
+async def test_pump_removes_deleted_entity():
+    client = HAClient("http://test.local", "token")
+    client.state_cache["sensor.x"] = {"state": "1"}
+    client.history["sensor.x"] = [1]
+    client._ws = _FakeWS([json.dumps({"type": "event", "event": {
+        "event_type": "state_changed", "data": {"entity_id": "sensor.x", "new_state": None}}})])
+    await _run_pump_once(client)
+    assert "sensor.x" not in client.state_cache
+    assert "sensor.x" not in client.history
+
+async def test_pump_reconnects_and_resyncs():
+    client = HAClient("http://test.local", "token")
+    client._ws = _FakeWS([])
+    client.connect_ws = AsyncMock()
+    client.initial_states = AsyncMock()
+    with patch("ha_client.asyncio.sleep", side_effect=asyncio.CancelledError):
+        with pytest.raises(asyncio.CancelledError):
+            await client.pump()
+    client.connect_ws.assert_awaited_once()
+    client.initial_states.assert_awaited_once()
